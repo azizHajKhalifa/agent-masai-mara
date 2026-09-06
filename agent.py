@@ -2,6 +2,7 @@
 agent.py — ask a question in English, get an answer computed from
 mara.duckdb.
 
+
 """
 
 import os
@@ -57,12 +58,20 @@ IMPORTANT: When you write your final answer, clearly separate two kinds of
 information:
 1. Facts that came directly from a tool result (query_data or
    search_species) — state these as verified data from the database.
-2. Anything else you add from your own general knowledge (e.g. background
-   facts about a species not present in the tool result) — label this
+2. Anything else you add from your own general knowledge — label this
    explicitly, e.g. "(general knowledge, not from the database: ...)".
-Do not blend the two into one unlabeled sentence. If a question cannot be
-answered from the tools at all, say so plainly rather than answering purely
-from general knowledge without flagging it.
+
+Only include a general-knowledge addition if it adds real information the
+tools could not provide (e.g. an ecological fact, a behavior, a reason
+something might be true). Do NOT add a general-knowledge line that just
+restates or explains the database result in different words (e.g. do not
+explain what an IUCN code like "VU" stands for if that is the only
+addition — that is not new information, so leave it out). If you have
+nothing genuinely new to add beyond the tool result, do not include a
+general-knowledge section at all.
+
+If a question cannot be answered from the tools at all, say so plainly
+rather than answering purely from general knowledge without flagging it.
 """
 
 def query_data(sql: str) -> str:
@@ -141,43 +150,46 @@ def ask(question: str) -> str:
         {"role": "user", "content": question},
     ]
     tools_used = []
+    max_rounds = 5  # safety cap so a confused model can't loop forever
 
-    # First call: the model decides whether it needs the tool
-    response = client.chat.completions.create(
-        model="openai/gpt-oss-120b",
-        messages=messages,
-        tools=TOOLS,
-    )
-    msg = response.choices[0].message
+    for round_num in range(max_rounds):
+        response = client.chat.completions.create(
+            model="openai/gpt-oss-120b",
+            messages=messages,
+            tools=TOOLS,  # always offered, every round — this is the actual fix
+        )
+        msg = response.choices[0].message
 
-    # If it didn't ask for a tool, just return its answer
-    if not msg.tool_calls:
-        log_usage(question, [])
-        return msg.content
+        # No tool call this round — the model is ready to give a final answer
+        if not msg.tool_calls:
+            log_usage(question, tools_used)
+            return msg.content
 
-    # It asked for a tool — run whichever one it named
-    messages.append(msg)
-    for call in msg.tool_calls:
-        args = json.loads(call.function.arguments)
-        name = call.function.name
-        tools_used.append(name)
-        if name == "query_data":
-            sql = args["sql"]
-            print(f"\n[running SQL: {sql}]\n")
-            result = query_data(sql)
-        elif name == "search_species":
-            q = args["query"]
-            print(f"\n[searching species for: {q}]\n")
-            result = search_species(q)
-        else:
-            result = f"Unknown tool: {name}"
-        messages.append({
-            "role": "tool",
-            "tool_call_id": call.id,
-            "content": result,
-        })
+        # It wants a tool — run whichever one(s) it named, then loop again
+        messages.append(msg)
+        for call in msg.tool_calls:
+            args = json.loads(call.function.arguments)
+            name = call.function.name
+            tools_used.append(name)
+            if name == "query_data":
+                sql = args["sql"]
+                print(f"\n[round {round_num+1}] [running SQL: {sql}]\n")
+                result = query_data(sql)
+            elif name == "search_species":
+                q = args["query"]
+                print(f"\n[round {round_num+1}] [searching species for: {q}]\n")
+                result = search_species(q)
+            else:
+                result = f"Unknown tool: {name}"
+            messages.append({
+                "role": "tool",
+                "tool_call_id": call.id,
+                "content": result,
+            })
 
-    # Second call: the model writes a final answer using the tool result(s)
+    # Hit the round cap without a final answer — ask one more time with
+    # tools disabled entirely, so the model is forced to answer with
+    # whatever it already has rather than trying yet another tool call.
     final = client.chat.completions.create(
         model="openai/gpt-oss-120b",
         messages=messages,
