@@ -18,3 +18,4 @@ venv/
 # OS
 .DS_Store
 Thumbs.db
+agent_usage_log.csv
