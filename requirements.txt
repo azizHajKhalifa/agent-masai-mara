@@ -1,2 +1,5 @@
 duckdb>=1.0
-anthropic>=0.40
+groq
+python-dotenv
+chromadb
+sentence-transformers
