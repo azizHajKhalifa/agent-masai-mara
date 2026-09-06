@@ -2,6 +2,7 @@
 agent.py — ask a question in English, get an answer computed from
 mara.duckdb.
 
+    python agent.py
 
 """
 
