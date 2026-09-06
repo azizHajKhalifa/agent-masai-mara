@@ -61,7 +61,8 @@ final test results, with this gap stated plainly rather than hidden.
 also given a short description and a conservation status.
 
 The descriptions were written by reading each species' Wikipedia article and
-asking Claude to summarise it.
+asking Claude to summarise it in original wording, so no copyrighted text is
+reproduced.
 
 Conservation statuses were looked up directly on iucnredlist.org for each
 species. Some dataset labels cover more than one possible species (for
@@ -71,6 +72,22 @@ statuses could be wrong — either because the wrong species was assumed, or
 because a status was misread or has changed since it was checked (checked
 August 2026). Domestic animals and non-species labels have no status, since
 IUCN doesn't assess those.
+
+## Semantic search — an early finding
+
+Testing `search_species` on "find species similar to zebra" returned oribi,
+wildebeest, topi, giraffe, and genet — a poor match; none of these actually
+resemble a zebra in the way the query implies (striped, equine, herd
+grazer). This suggests the initial one-sentence descriptions are too
+generic to separate visually distinct species in embedding space.
+
+This is being addressed with a description-improvement pass: an agent
+re-reads the original Wikipedia source text for each species (not just its
+own general knowledge, to keep facts grounded and avoid inventing details)
+alongside the current short description, and proposes a revised, more
+distinctive description. Changes are reviewed before being written back and
+re-embedded. Before/after search quality on cases like the zebra query above
+is the way this improvement is being evaluated.
 
 ## Scripts
 
