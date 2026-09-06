@@ -7,11 +7,22 @@ mara.duckdb.
 import os
 import json
 import duckdb
+import chromadb
+from chromadb.utils import embedding_functions
 from dotenv import load_dotenv
 from groq import Groq
 
 load_dotenv()
 client = Groq(api_key=os.environ.get("GROQ_API_KEY"))
+
+# --- species search setup (loaded once, at startup) ---
+_embed_fn = embedding_functions.SentenceTransformerEmbeddingFunction(
+    model_name="all-MiniLM-L6-v2"
+)
+_chroma = chromadb.PersistentClient(path="chroma_db")
+_species_collection = _chroma.get_or_create_collection(
+    name="species", embedding_function=_embed_fn
+)
 
 SCHEMA = """
 You can query a DuckDB database with these tables:
@@ -37,6 +48,21 @@ specifically about one of the sub-categories.
 
 To answer a question, write ONE SQL query. Join tables as needed using
 image_id, category_id, and location.
+
+You also have a search_species tool for meaning-based questions (e.g.
+"find species similar to impala", "which threatened grazers are here") that
+query_data cannot answer, since SQL can only match exact text, not meaning.
+
+IMPORTANT: When you write your final answer, clearly separate two kinds of
+information:
+1. Facts that came directly from a tool result (query_data or
+   search_species) — state these as verified data from the database.
+2. Anything else you add from your own general knowledge (e.g. background
+   facts about a species not present in the tool result) — label this
+   explicitly, e.g. "(general knowledge, not from the database: ...)".
+Do not blend the two into one unlabeled sentence. If a question cannot be
+answered from the tools at all, say so plainly rather than answering purely
+from general knowledge without flagging it.
 """
 
 def query_data(sql: str) -> str:
@@ -69,8 +95,44 @@ TOOLS = [
                 "required": ["sql"],
             },
         },
-    }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "search_species",
+            "description": (
+                "Search for species by meaning or description, not exact name. "
+                "Use this for questions like 'find species similar to X', "
+                "'what threatened grazers are there', or anything asking "
+                "about appearance, behaviour, or characteristics rather than "
+                "an exact species name or a count."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "What to search for, in natural language."}
+                },
+                "required": ["query"],
+            },
+        },
+    },
 ]
+
+
+def search_species(query: str, n_results: int = 5) -> str:
+    """Semantic search over species descriptions. Returns matching species."""
+    result = _species_collection.query(query_texts=[query], n_results=n_results)
+    if not result["ids"][0]:
+        return "No matching species found."
+    lines = []
+    for name, meta, dist in zip(
+        result["ids"][0], result["metadatas"][0], result["distances"][0]
+    ):
+        lines.append(
+            f"{name} (kind={meta.get('kind')}, iucn_status={meta.get('iucn_status')}, "
+            f"relevance_distance={dist:.3f})"
+        )
+    return "\n".join(lines)
 
 
 def ask(question: str) -> str:
@@ -78,6 +140,7 @@ def ask(question: str) -> str:
         {"role": "system", "content": SCHEMA},
         {"role": "user", "content": question},
     ]
+    tools_used = []
 
     # First call: the model decides whether it needs the tool
     response = client.chat.completions.create(
@@ -89,27 +152,48 @@ def ask(question: str) -> str:
 
     # If it didn't ask for a tool, just return its answer
     if not msg.tool_calls:
+        log_usage(question, [])
         return msg.content
 
-    # It asked for the tool — run the SQL it wrote
+    # It asked for a tool — run whichever one it named
     messages.append(msg)
     for call in msg.tool_calls:
         args = json.loads(call.function.arguments)
-        sql = args["sql"]
-        print(f"\n[running SQL: {sql}]\n")
-        result = query_data(sql)
+        name = call.function.name
+        tools_used.append(name)
+        if name == "query_data":
+            sql = args["sql"]
+            print(f"\n[running SQL: {sql}]\n")
+            result = query_data(sql)
+        elif name == "search_species":
+            q = args["query"]
+            print(f"\n[searching species for: {q}]\n")
+            result = search_species(q)
+        else:
+            result = f"Unknown tool: {name}"
         messages.append({
             "role": "tool",
             "tool_call_id": call.id,
             "content": result,
         })
 
-    # Second call: the model writes a final answer using the SQL result
+    # Second call: the model writes a final answer using the tool result(s)
     final = client.chat.completions.create(
         model="openai/gpt-oss-120b",
         messages=messages,
     )
+    log_usage(question, tools_used)
     return final.choices[0].message.content
+
+
+def log_usage(question: str, tools: list) -> None:
+    """Appends which tool(s) were used per question to a small log file,
+    so tool usage can be reviewed later (e.g. how often semantic search
+    gets used vs. SQL, and for what kinds of questions)."""
+    with open("agent_usage_log.csv", "a", encoding="utf-8") as f:
+        tools_str = "|".join(tools) if tools else "none"
+        safe_q = question.replace(",", ";")
+        f.write(f"{safe_q},{tools_str}\n")
 
 
 if __name__ == "__main__":
