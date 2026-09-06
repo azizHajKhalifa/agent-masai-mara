@@ -73,21 +73,41 @@ because a status was misread or has changed since it was checked (checked
 August 2026). Domestic animals and non-species labels have no status, since
 IUCN doesn't assess those.
 
-## Semantic search — an early finding
+## Semantic search — two findings from testing
 
-Testing `search_species` on "find species similar to zebra" returned oribi,
-wildebeest, topi, giraffe, and genet — a poor match; none of these actually
-resemble a zebra in the way the query implies (striped, equine, herd
-grazer). This suggests the initial one-sentence descriptions are too
-generic to separate visually distinct species in embedding space.
+**Finding 1 — description quality matters, and this was fixed.**
+Testing `search_species` on "find species similar to zebra" originally
+returned oribi, wildebeest, topi, giraffe, and genet — none visually close
+to a zebra. The initial one-sentence descriptions were too generic to
+separate species in embedding space. An improvement pass (draft from the
+original Wikipedia source text, then a second pass checking the draft for
+any claim not supported by that source) was applied to all ~40 species.
+After re-embedding, "zebra" now returns itself as the top result
+(distance 0.406, down from not appearing at all), confirming the fix
+improved retrievability for its own description.
 
-This is being addressed with a description-improvement pass: an agent
-re-reads the original Wikipedia source text for each species (not just its
-own general knowledge, to keep facts grounded and avoid inventing details)
-alongside the current short description, and proposes a revised, more
-distinctive description. Changes are reviewed before being written back and
-re-embedded. Before/after search quality on cases like the zebra query above
-is the way this improvement is being evaluated.
+**Finding 2 — better text does not guarantee good clustering; a real
+embedding-model limitation.** A second test, "find species similar to
+cheetah," did not return leopard — the most obvious real match (both are
+large spotted cats) — in the top 5. This was initially suspected to be
+another description-quality gap: checking directly found leopard had no
+description at all (`NULL`), never having been included in the original
+enrichment batch. A real, specific, fully-grounded description was written
+from a genuine Wikipedia source (rosette-pattern spots, round pupils,
+tail shorter than body, regional colour variation) and re-embedded.
+Leopard **still** did not surface as similar to cheetah — checked directly
+against all 40 species, leopard ranked **33rd out of 40** (distance 0.801)
+for a "cheetah" query, despite being the closest real-world match available
+in the dataset.
+
+This is evidence the limitation is not description quality but the
+embedding model itself (`all-MiniLM-L6-v2`, run on short, single-sentence,
+fact-style descriptions): it appears to weight broad ecological similarity
+(African mammal, savanna habitat, general carnivore/omnivore) more heavily
+than a human would consider decisive shared traits (both being large
+spotted cats). Longer, more narrative descriptions, or an embedding model
+specifically tuned for fine-grained visual similarity, would likely perform
+better — not attempted here, noted as a limitation.
 
 ## Scripts
 
