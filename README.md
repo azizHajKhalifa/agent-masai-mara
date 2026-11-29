@@ -6,7 +6,8 @@ full dataset, semantic search over species descriptions, or CLIP search
 over the photos themselves. A second AI then checks the answer against the
 data before you see it.
 
-**Live demo:** _coming soon (Streamlit Community Cloud)_
+**Live demo: [agent-masai-mara.streamlit.app](https://agent-masai-mara.streamlit.app/)**
+(free hosting: if the app has been asleep, the first load takes a minute)
 
 Example questions:
 
@@ -408,6 +409,9 @@ python build_crop_index.py
   from location rather than confirmed.
 - The verifier checks answers against tool results, not the data itself.
   It doesn't catch everything, and its test cases were written by hand.
+- No end-to-end evaluation: each part is tested (SQL security, verifier,
+  photo accuracy, text similarity), but the whole agent's accuracy and
+  tool choice on a set of real questions hasn't been measured.
 - 40 categories are missing from at least one split; `bushbuck` and
   `leopard` have no validation images.
 - The 630 blank-labelled images were spot-checked, not fully verified.
