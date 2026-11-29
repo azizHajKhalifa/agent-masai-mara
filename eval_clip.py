@@ -3,6 +3,7 @@ eval_clip.py - a quick check of how well CLIP recognises the 8 species.
 
     python eval_clip.py                  # whole photos (image_index.npz)
     python eval_clip.py crop_index.npz   # animal crops
+    python eval_clip.py combined         # average of crop and whole-photo scores
 
 Zero-shot: CLIP was never trained on this dataset, so every sample photo
 can be used for the check without leaking anything. For each photo, CLIP
@@ -18,7 +19,7 @@ from collections import Counter
 
 import numpy as np
 
-from image_search import COMMON_NAMES, encode_texts, load_index
+from image_search import COMMON_NAMES, CROP_PATH, WHOLE_PATH, encode_texts, load_index
 
 TEMPLATES = [
     "a camera trap photo of a {}.",
@@ -28,12 +29,17 @@ TEMPLATES = [
 
 
 def main():
-    path = sys.argv[1] if len(sys.argv) > 1 else "image_index.npz"
+    path = sys.argv[1] if len(sys.argv) > 1 else WHOLE_PATH
+    combined = path == "combined"
     try:
-        index = load_index(path)
+        index = load_index(CROP_PATH if combined else path)
+        whole = load_index(WHOLE_PATH) if combined else None
     except FileNotFoundError:
-        raise SystemExit(f"{path} not found - build it first")
-    report_path = "clip_eval_crop.md" if "crop" in path else "clip_eval.md"
+        raise SystemExit(f"index not found ({path}) - build it first")
+    if combined and [str(i) for i in whole["image_ids"]] != [str(i) for i in index["image_ids"]]:
+        raise SystemExit("crop and whole-photo indexes contain different photos")
+    report_path = ("clip_eval_combined.md" if combined
+                   else "clip_eval_crop.md" if "crop" in path else "clip_eval.md")
 
     labels = list(COMMON_NAMES)
     class_vectors = []
@@ -44,11 +50,15 @@ def main():
     class_vectors = np.stack(class_vectors)
 
     truth = index["species"]
-    pred = np.array(labels)[np.argmax(index["vectors"] @ class_vectors.T, axis=1)]
+    scores = index["vectors"] @ class_vectors.T
+    if combined:
+        scores = (scores + whole["vectors"] @ class_vectors.T) / 2
+    pred = np.array(labels)[np.argmax(scores, axis=1)]
     night = index["night"]
     correct = pred == truth
 
-    kind = "animal crops" if "crop" in path else "whole photos"
+    kind = ("crop + whole photo, averaged" if combined
+            else "animal crops" if "crop" in path else "whole photos")
     lines = [f"# CLIP zero-shot check (8 species, {kind})", ""]
     lines.append(f"Model: `{index['model']}`, {len(truth)} photos, "
                  f"{int(night.sum())} infrared night shots.\n")

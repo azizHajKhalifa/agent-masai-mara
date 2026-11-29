@@ -34,6 +34,8 @@ PROGRESS = {
     "similar_species": "Comparing species descriptions...",
     "search_images": "Searching the photos...",
     "similar_species_by_photos": "Comparing species photos...",
+    "verifier": "Double-checking the answer against the data...",
+    "reviser": "Fixing a problem the check found...",
 }
 APP_INSTRUCTIONS = (
     "You are running inside a web app that shows the photos from "
@@ -113,10 +115,26 @@ def show_steps(steps):
             st.text(result if len(result) <= 1500 else result[:1500] + "\n... (cut)")
 
 
+def show_verification(v):
+    if not v or v["status"] == "skipped":
+        return
+    if v["status"] == "verified":
+        st.caption(f"✓ Checked against the data by a second AI ({v['model']}): no problems found.")
+    elif v["status"] == "corrected":
+        with st.expander("⚠ A second AI found a problem in the first draft, so it was corrected"):
+            for issue in v["issues"]:
+                st.markdown(f"- {issue}")
+            st.caption(f"Checked by {v['model']}. First draft:")
+            st.text(v["draft"][:1500])
+    else:
+        st.caption("This answer could not be double-checked.")
+
+
 def render_message(m):
     with st.chat_message(m["role"]):
         st.markdown(m["content"])
         if m["role"] == "assistant":
+            show_verification(m.get("verification"))
             show_photos(m.get("photos", []))
             show_steps(m.get("steps", []))
 
@@ -136,6 +154,11 @@ with st.sidebar:
     st.caption(
         "Limits: no dates or times in the data; IUCN status recorded for 41 of 100 "
         "categories; photo search covers only the sample. Data: LILA BC, WWF-UK / UCL."
+    )
+    check_answers = st.toggle(
+        "Double-check answers with a second AI", value=True,
+        help="A second model checks each answer against the data before you see it. "
+             "Slower, but catches invented facts.",
     )
     if st.button("New conversation"):
         st.session_state.messages = []
@@ -179,7 +202,8 @@ if question:
                     status.write(PROGRESS.get(step["tool"], "Working..."))
                 try:
                     result = load_agent().run_agent(
-                        question, history, on_step=on_step, extra_instructions=APP_INSTRUCTIONS
+                        question, history, on_step=on_step,
+                        extra_instructions=APP_INSTRUCTIONS, check=check_answers,
                     )
                     status.update(label="Done", state="complete", expanded=False)
                 except Exception:
@@ -187,11 +211,13 @@ if question:
                     status.update(label="Something went wrong", state="error")
                     result = {"answer": "Sorry, something went wrong while answering. "
                                         "Please try again or rephrase the question.",
-                              "steps": [], "photos": []}
+                              "steps": [], "photos": [], "verification": None}
             st.markdown(result["answer"])
+            show_verification(result.get("verification"))
             show_photos(result["photos"])
             show_steps(result["steps"])
 
         st.session_state.questions_asked += 1
         st.session_state.messages.append({"role": "assistant", "content": result["answer"],
-                                          "steps": result["steps"], "photos": result["photos"]})
+                                          "steps": result["steps"], "photos": result["photos"],
+                                          "verification": result.get("verification")})

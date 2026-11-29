@@ -12,8 +12,12 @@ os.environ.setdefault("USE_TF", "0")  # stop transformers loading TensorFlow
 
 import numpy as np
 
-# Use the animal-crop index if it exists, else the whole-photo index.
-INDEX_PATH = "crop_index.npz" if os.path.exists("crop_index.npz") else "image_index.npz"
+CROP_PATH = "crop_index.npz"
+WHOLE_PATH = "image_index.npz"
+# Main index: animal crops if they exist (best for "which animal" and "looks
+# like"), else whole photos. Text search also adds the whole-photo score
+# when both exist, so scene words (herd, water, close-up) still count.
+INDEX_PATH = CROP_PATH if os.path.exists(CROP_PATH) else WHOLE_PATH
 
 # readable names for the text prompts and answers
 COMMON_NAMES = {
@@ -28,6 +32,7 @@ COMMON_NAMES = {
 }
 
 _index = None
+_whole_aligned = None   # whole-photo vectors in the same order as _index
 _model = None
 _tokenizer = None
 
@@ -45,6 +50,42 @@ def load_index(path=None):
         data = np.load(INDEX_PATH, allow_pickle=False)
         _index = {key: data[key] for key in data.files}
     return _index
+
+
+def _whole_vectors_aligned():
+    """Whole-photo vectors in the same photo order as the crop index, or
+    None if only one index exists or the two don't contain the same photos."""
+    global _whole_aligned
+    index = load_index()
+    if _whole_aligned is None:
+        if INDEX_PATH != CROP_PATH or not os.path.exists(WHOLE_PATH):
+            _whole_aligned = False
+        else:
+            whole = load_index(WHOLE_PATH)
+            pos = {str(i): k for k, i in enumerate(whole["image_ids"])}
+            ids = [str(i) for i in index["image_ids"]]
+            _whole_aligned = (whole["vectors"][[pos[i] for i in ids]]
+                              if all(i in pos for i in ids) else False)
+    return None if _whole_aligned is False else _whole_aligned
+
+
+def photo_scores(text_vectors):
+    """Text-to-photo scores. With both indexes: the average of the score on
+    the cropped animal and on the whole scene."""
+    index = load_index()
+    scores = index["vectors"] @ text_vectors.T
+    whole = _whole_vectors_aligned()
+    if whole is not None:
+        scores = (scores + whole @ text_vectors.T) / 2
+    return scores
+
+
+def scoring_mode():
+    if load_index() is None:
+        return "none"
+    if _whole_vectors_aligned() is not None:
+        return "combined"
+    return "crops" if INDEX_PATH == CROP_PATH else "whole photos"
 
 
 def _load_text_model():
@@ -94,7 +135,7 @@ def search_images_data(query: str, n: int = 5, species: str | None = None):
     if index is None:
         return _missing_index_message()
     n = max(1, min(int(n), 10))
-    scores = index["vectors"] @ encode_texts([query])[0]
+    scores = photo_scores(encode_texts([query]))[:, 0]
     order = np.argsort(-scores)
     if species:
         species = species.strip().lower().replace(" ", "_")
@@ -129,10 +170,18 @@ def search_images(query: str, n: int = 5, species: str | None = None) -> str:
         for p in found
     ]
     total = len(index["image_ids"])
+    how = {
+        "combined": ("Each photo is scored on both the cropped animal (good for which "
+                     "animal, colour, pattern, day/night) and the whole scene (needed "
+                     "for herds, water, distance to camera), averaged."),
+        "crops": ("Photos are scored on a crop around the main animal only: background, "
+                  "herd size and distance to the camera are mostly NOT visible to this search."),
+        "whole photos": "Photos are scored on the whole scene.",
+    }[scoring_mode()]
     return (
         f"Top {len(lines)} best matches out of {total} sample photos for '{query}'. "
         f"These are only the closest matches, NOT all matching photos "
-        f"(photo index covers only: {', '.join(COMMON_NAMES)}):\n" + "\n".join(lines)
+        f"(photo index covers only: {', '.join(COMMON_NAMES)}). {how}\n" + "\n".join(lines)
     )
 
 

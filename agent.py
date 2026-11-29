@@ -13,6 +13,7 @@ import threading
 import duckdb
 
 import image_search
+import verifier
 import chromadb
 from chromadb.utils import embedding_functions
 from dotenv import load_dotenv
@@ -82,7 +83,14 @@ gazelle_grants and giraffe. Always say this limit when you use them.
 For counts, sites or statuses, use query_data, not the photo tools: the
 photo sample is not the whole dataset.
 search_images returns only the closest matches (top 5 by default). Never
-say these are "all" or "the only" matching photos.
+say these are "all" or "the only" matching photos. It is most reliable for
+which animal it is, its colours and patterns, and day vs. night; for scene
+details (herds, water, distance to the camera) say the matches are
+approximate. If the user asks for photos of a species outside the 8, say
+the photo search doesn't cover it instead of showing other animals.
+When the user names one of the 8 species, ALWAYS pass it as the species
+argument (e.g. species="zebra"), so the dataset's own labels pick the
+animal and the search only has to rank the scene.
 
 Working step by step:
 - You can chain tools: use the result of one tool to decide the next call.
@@ -107,6 +115,9 @@ Conservation status rules:
   threatened species, mention that some categories have no recorded status.
 - Do not filter with kind <> 'non_species' alone: NULL kinds would be
   dropped. Use (kind IS NULL OR kind <> 'non_species') instead.
+
+If you decline a request, add one short sentence saying what you can help
+with (questions about the camera trap data, species, sites and photos).
 
 Don't show internal ids (category_id, annotation id) in answers; use
 species names. Only mention category names that actually appeared in a
@@ -354,6 +365,18 @@ def similar_species(name: str, n_results: int = 5) -> str:
     return f"Species most similar to {name}:\n" + "\n".join(lines[:n_results])
 
 
+def _category_names() -> str:
+    """All category names, read once, as reference data for the verifier."""
+    try:
+        with duckdb.connect(DB_PATH, read_only=True) as con:
+            return ", ".join(r[0] for r in con.execute(
+                "SELECT name FROM categories ORDER BY name").fetchall())
+    except Exception:
+        return ""
+
+
+CATEGORY_NAMES = _category_names()
+
 MODEL = "openai/gpt-oss-120b"
 MAX_ROUNDS = 5        # safety cap so a confused model can't loop forever
 MAX_HISTORY = 6       # earlier messages kept for follow-up questions
@@ -382,13 +405,15 @@ def _run_tool(name: str, args) -> tuple[str, str, list]:
 
 
 def run_agent(question: str, history: list | None = None, on_step=None,
-              extra_instructions: str = "") -> dict:
+              extra_instructions: str = "", check: bool = True) -> dict:
     """Answers one question. history = earlier {"role", "content"} messages
     (user questions and final answers only). on_step(step) is called after
     each tool call, e.g. to print it.
 
-    Returns {"answer": str, "steps": [...], "photos": [...]}, where each step
-    is {"tool", "description", "result"} and photos come from search_images.
+    Returns {"answer", "steps", "photos", "verification"}, where each step
+    is {"tool", "description", "result"}, photos come from search_images and
+    verification is {"status", "issues", "model", "draft"} (see _check).
+    check=False skips the verifier (faster, uses fewer API calls).
     """
     earlier = [
         {"role": m["role"], "content": m["content"]}
@@ -408,8 +433,7 @@ def run_agent(question: str, history: list | None = None, on_step=None,
         )
         msg = response.choices[0].message
         if not msg.tool_calls:
-            log_usage(question, [st["tool"] for st in steps])
-            return {"answer": msg.content or "", "steps": steps, "photos": photos}
+            return _finish(question, messages, msg.content or "", steps, photos, check, on_step)
 
         messages.append(msg)
         for call in msg.tool_calls:
@@ -433,8 +457,48 @@ def run_agent(question: str, history: list | None = None, on_step=None,
     # Hit the round cap: ask once more with tools disabled, so the model
     # answers with what it already has instead of calling yet another tool.
     final = client.chat.completions.create(model=MODEL, messages=messages)
+    return _finish(question, messages, final.choices[0].message.content or "",
+                   steps, photos, check, on_step)
+
+
+def _finish(question, messages, draft, steps, photos, check, on_step) -> dict:
+    """Runs the verifier on the draft and, if it finds problems, lets the
+    main agent revise once. Status values:
+      skipped    - verifier off, or no tool was used (nothing to check against)
+      verified   - verifier found no problems
+      corrected  - problems found and the answer was revised
+      unverified - the check itself failed (model error or unreadable reply)
+    """
     log_usage(question, [st["tool"] for st in steps])
-    return {"answer": final.choices[0].message.content or "", "steps": steps, "photos": photos}
+    result = {"answer": draft, "steps": steps, "photos": photos}
+    if not check or not steps:
+        result["verification"] = {"status": "skipped", "issues": [], "model": None, "draft": None}
+        return result
+
+    if on_step:
+        on_step({"tool": "verifier", "description": "Checking the answer", "result": ""})
+    report = verifier.verify(client, question, steps, draft, fallback_model=MODEL,
+                             categories=CATEGORY_NAMES)
+    if report["ok"] is None:
+        status, answer = "unverified", draft
+    elif report["ok"]:
+        status, answer = "verified", draft
+    else:
+        if on_step:
+            on_step({"tool": "reviser", "description": "Fixing the answer", "result": ""})
+        fix = client.chat.completions.create(
+            model=MODEL,
+            messages=messages + [
+                {"role": "assistant", "content": draft},
+                {"role": "user", "content": verifier.revision_request(report["issues"])},
+            ],
+        )
+        status, answer = "corrected", fix.choices[0].message.content or draft
+    result["answer"] = answer
+    result["verification"] = {"status": status, "issues": report["issues"],
+                              "model": report["model"],
+                              "draft": draft if status == "corrected" else None}
+    return result
 
 
 def ask(question: str, history: list | None = None) -> str:
@@ -442,7 +506,12 @@ def ask(question: str, history: list | None = None) -> str:
     result = run_agent(
         question, history, on_step=lambda st: print(f"\n[{st['description']}]\n")
     )
-    return result["answer"]
+    v = result["verification"]
+    note = {"verified": f"[checked by {v['model']}: no problems found]",
+            "corrected": f"[checked by {v['model']}: corrected] " + " | ".join(v["issues"]),
+            "unverified": "[could not be checked]",
+            "skipped": ""}[v["status"]]
+    return result["answer"] + (f"\n\n{note}" if note else "")
 
 
 def log_usage(question: str, tools: list) -> None:
