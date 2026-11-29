@@ -81,6 +81,22 @@ gazelle_grants and giraffe. Always say this limit when you use them.
   what looks like one of those 8 species.
 For counts, sites or statuses, use query_data, not the photo tools: the
 photo sample is not the whole dataset.
+search_images returns only the closest matches (top 5 by default). Never
+say these are "all" or "the only" matching photos.
+
+Working step by step:
+- You can chain tools: use the result of one tool to decide the next call.
+  Example: "Which threatened species was seen at the most sites? Show me a
+  photo of it" -> query_data to find the species, then search_images for it.
+- This may be a conversation. Use earlier turns to understand follow-ups
+  like "and at night?" or "show me those", but re-run tools for any new
+  number instead of reusing an old one from memory.
+- Sanity-check surprising results before answering. If a count is 0 for an
+  animal that should exist, check the categories table for other names
+  (for example lion, lion_female, lion_male) and try again.
+- If a question is ambiguous in a way that changes the answer a lot, either
+  answer every reading briefly or ask ONE short clarifying question. Prefer
+  answering when you can.
 
 Conservation status rules:
 - iucn_status uses IUCN codes: CR, EN, VU, NT, LC. "Threatened" means CR,
@@ -92,7 +108,9 @@ Conservation status rules:
 - Do not filter with kind <> 'non_species' alone: NULL kinds would be
   dropped. Use (kind IS NULL OR kind <> 'non_species') instead.
 
-Only mention category names that actually appeared in a tool result.
+Don't show internal ids (category_id, annotation id) in answers; use
+species names. Only mention category names that actually appeared in a
+tool result.
 Never invent sub-categories (for example, there is no "wildebeest_male");
 if you need to know which categories exist, query the categories table.
 
@@ -169,10 +187,23 @@ def query_data(sql: str) -> str:
             lines.append(f"(output cut at {MAX_ROWS} rows; aggregate or add LIMIT)")
         return "\n".join(lines)
     except Exception as e:
-        return f"SQL error: {e}"
+        return _safe_sql_error(e)
     finally:
         if con is not None:
             con.close()
+
+
+def _safe_sql_error(e: Exception) -> str:
+    """Error text for the model and the app: useful enough to fix a query,
+    but without file paths or other details about the machine."""
+    first_line = str(e).strip().splitlines()[0] if str(e).strip() else type(e).__name__
+    if "Permission Error" in first_line:
+        return ("SQL error: Permission denied. This tool can only read the "
+                "four database tables; files, settings and the network are blocked.")
+    if "INTERRUPT" in first_line:
+        return f"SQL error: query stopped after {TIMEOUT_SECONDS}s. Simplify it or add filters."
+    home = os.path.expanduser("~")
+    return "SQL error: " + first_line.replace(home, "~")[:300]
 
 def wrap_tool_result(tool_name: str, result: str) -> str:
     """Marks a tool result as data for the model. Any tag-like text inside
@@ -323,77 +354,95 @@ def similar_species(name: str, n_results: int = 5) -> str:
     return f"Species most similar to {name}:\n" + "\n".join(lines[:n_results])
 
 
-def ask(question: str) -> str:
-    messages = [
-        {"role": "system", "content": SCHEMA},
-        {"role": "user", "content": question},
-    ]
-    tools_used = []
-    max_rounds = 5  # safety cap so a confused model can't loop forever
+MODEL = "openai/gpt-oss-120b"
+MAX_ROUNDS = 5        # safety cap so a confused model can't loop forever
+MAX_HISTORY = 6       # earlier messages kept for follow-up questions
 
-    for round_num in range(max_rounds):
+
+def _run_tool(name: str, args) -> tuple[str, str, list]:
+    """Runs one tool call. Returns (short description, result text, photos)."""
+    if not isinstance(args, dict):
+        return "invalid arguments", "Tool arguments were not valid JSON. Try again.", []
+    if name == "query_data" and isinstance(args.get("sql"), str):
+        return f"Ran SQL: {args['sql']}", query_data(args["sql"]), []
+    if name == "search_species" and isinstance(args.get("query"), str):
+        return f"Searched descriptions for: {args['query']}", search_species(args["query"]), []
+    if name == "similar_species" and isinstance(args.get("name"), str):
+        return f"Compared descriptions to: {args['name']}", similar_species(args["name"]), []
+    if name == "search_images" and isinstance(args.get("query"), str):
+        sp = args.get("species") if isinstance(args.get("species"), str) else None
+        label = f"Searched photos for: {args['query']}" + (f" (only {sp})" if sp else "")
+        found = image_search.search_images_data(args["query"], species=sp)
+        photos = found if isinstance(found, list) else []
+        return label, image_search.search_images(args["query"], species=sp), photos
+    if name == "similar_species_by_photos" and isinstance(args.get("name"), str):
+        return (f"Compared photos to: {args['name']}",
+                image_search.similar_species_by_photos(args["name"]), [])
+    return f"unknown tool {name}", f"Unknown tool or missing argument: {name}", []
+
+
+def run_agent(question: str, history: list | None = None, on_step=None,
+              extra_instructions: str = "") -> dict:
+    """Answers one question. history = earlier {"role", "content"} messages
+    (user questions and final answers only). on_step(step) is called after
+    each tool call, e.g. to print it.
+
+    Returns {"answer": str, "steps": [...], "photos": [...]}, where each step
+    is {"tool", "description", "result"} and photos come from search_images.
+    """
+    earlier = [
+        {"role": m["role"], "content": m["content"]}
+        for m in (history or [])
+        if m.get("role") in ("user", "assistant") and isinstance(m.get("content"), str)
+    ][-MAX_HISTORY:]
+    if earlier and earlier[0]["role"] == "assistant":
+        earlier = earlier[1:]  # start with a question, not a half exchange
+    system = SCHEMA + ("\n" + extra_instructions if extra_instructions else "")
+    messages = [{"role": "system", "content": system}, *earlier,
+                {"role": "user", "content": question}]
+
+    steps, photos = [], []
+    for _ in range(MAX_ROUNDS):
         response = client.chat.completions.create(
-            model="openai/gpt-oss-120b",
-            messages=messages,
-            tools=TOOLS,  # always offered, every round — this is the actual fix
+            model=MODEL, messages=messages, tools=TOOLS
         )
         msg = response.choices[0].message
-
-        # No tool call this round — the model is ready to give a final answer
         if not msg.tool_calls:
-            log_usage(question, tools_used)
-            return msg.content
+            log_usage(question, [st["tool"] for st in steps])
+            return {"answer": msg.content or "", "steps": steps, "photos": photos}
 
-        # It wants a tool — run whichever one(s) it named, then loop again
         messages.append(msg)
         for call in msg.tool_calls:
             name = call.function.name
-            tools_used.append(name)
             try:
                 args = json.loads(call.function.arguments or "{}")
             except json.JSONDecodeError:
                 args = None
-            if not isinstance(args, dict):
-                result = "Tool arguments were not valid JSON. Try again."
-            elif name == "query_data" and isinstance(args.get("sql"), str):
-                sql = args["sql"]
-                print(f"\n[round {round_num+1}] [running SQL: {sql}]\n")
-                result = query_data(sql)
-            elif name == "search_species" and isinstance(args.get("query"), str):
-                q = args["query"]
-                print(f"\n[round {round_num+1}] [searching species for: {q}]\n")
-                result = search_species(q)
-            elif name == "similar_species" and isinstance(args.get("name"), str):
-                target = args["name"]
-                print(f"\n[round {round_num+1}] [similar species to: {target}]\n")
-                result = similar_species(target)
-            elif name == "search_images" and isinstance(args.get("query"), str):
-                q = args["query"]
-                sp = args.get("species") if isinstance(args.get("species"), str) else None
-                print(f"\n[round {round_num+1}] [searching photos: {q}"
-                      f"{' (' + sp + ')' if sp else ''}]\n")
-                result = image_search.search_images(q, species=sp)
-            elif name == "similar_species_by_photos" and isinstance(args.get("name"), str):
-                target = args["name"]
-                print(f"\n[round {round_num+1}] [comparing photos to: {target}]\n")
-                result = image_search.similar_species_by_photos(target)
-            else:
-                result = f"Unknown tool or missing argument: {name}"
+            description, result, found = _run_tool(name, args)
+            step = {"tool": name, "description": description, "result": result}
+            steps.append(step)
+            photos.extend(p for p in found if p["image_id"] not in {q["image_id"] for q in photos})
+            if on_step:
+                on_step(step)
             messages.append({
                 "role": "tool",
                 "tool_call_id": call.id,
                 "content": wrap_tool_result(name, result),
             })
 
-    # Hit the round cap without a final answer — ask one more time with
-    # tools disabled entirely, so the model is forced to answer with
-    # whatever it already has rather than trying yet another tool call.
-    final = client.chat.completions.create(
-        model="openai/gpt-oss-120b",
-        messages=messages,
+    # Hit the round cap: ask once more with tools disabled, so the model
+    # answers with what it already has instead of calling yet another tool.
+    final = client.chat.completions.create(model=MODEL, messages=messages)
+    log_usage(question, [st["tool"] for st in steps])
+    return {"answer": final.choices[0].message.content or "", "steps": steps, "photos": photos}
+
+
+def ask(question: str, history: list | None = None) -> str:
+    """Terminal version: prints each step, returns the answer text."""
+    result = run_agent(
+        question, history, on_step=lambda st: print(f"\n[{st['description']}]\n")
     )
-    log_usage(question, tools_used)
-    return final.choices[0].message.content
+    return result["answer"]
 
 
 def log_usage(question: str, tools: list) -> None:
@@ -410,8 +459,13 @@ def log_usage(question: str, tools: list) -> None:
 
 if __name__ == "__main__":
     print("Ask a question about the wildlife data. Type 'quit' to exit.\n")
+    history = []
     while True:
-        q = input("> ")
-        if q.strip().lower() == "quit":
+        q = input("> ").strip()
+        if not q:
+            continue
+        if q.lower() == "quit":
             break
-        print("\n" + ask(q) + "\n")
+        answer = ask(q, history)
+        print("\n" + answer + "\n")
+        history += [{"role": "user", "content": q}, {"role": "assistant", "content": answer}]

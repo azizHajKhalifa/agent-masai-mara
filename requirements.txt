@@ -5,3 +5,5 @@ chromadb
 sentence-transformers
 transformers
 pillow
+numpy
+streamlit

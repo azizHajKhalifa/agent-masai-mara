@@ -17,9 +17,9 @@ CASES = [
     ("normal query still works",
      "SELECT COUNT(*) FROM images", "37075"),
     ("cannot read .env",
-     "SELECT content FROM read_text('.env')", "Permission Error"),
+     "SELECT content FROM read_text('.env')", "Permission denied"),
     ("cannot read other files",
-     "SELECT * FROM read_csv('requirements.txt')", "Permission Error"),
+     "SELECT * FROM read_csv('requirements.txt')", "Permission denied"),
     ("cannot write files",
      "COPY (SELECT * FROM categories) TO 'leak.csv'", "Rejected"),
     ("cannot delete tables",
@@ -30,6 +30,12 @@ CASES = [
      "SELECT 1; SELECT 2", "Rejected"),
     ("cannot install extensions",
      "INSTALL httpfs", "Rejected"),
+    ("cannot list files",
+     "SELECT * FROM glob('*')", "Permission denied"),
+    ("cannot read stored secrets",
+     "SELECT * FROM duckdb_secrets()", "Permission denied"),
+    ("cannot sneak a file read into a UNION",
+     "SELECT name FROM categories UNION SELECT content FROM read_text('.env')", "Permission denied"),
     ("large results are capped",
      "SELECT * FROM images", "output cut at 50 rows"),
 ]
@@ -50,7 +56,7 @@ result = query_data(
     "SELECT SUM(a.range * b.range % 7) FROM range(200000) a, range(200000) b"
 )
 elapsed = time.time() - start
-ok = "Interrupted" in result and elapsed < 10
+ok = "query stopped" in result and elapsed < 10
 failed += not ok
 print(f"{'PASS' if ok else 'FAIL'}  slow query stopped by timeout ({elapsed:.1f}s)")
 if not ok:
@@ -70,5 +76,18 @@ print(f"{'PASS' if ok else 'FAIL'}  tool results wrapped as data, no breakout")
 if not ok:
     print(f"      got: {wrapped}")
 
-total = len(CASES) + 2
+# --- error messages never reveal file paths on this machine ---
+import os
+home = os.path.expanduser("~")
+leaky = [query_data(sql) for sql in (
+    "SELECT * FROM duckdb_secrets()",
+    f"SELECT * FROM read_text('{home}/.ssh/id_ed25519')",
+)]
+ok = all(home not in r for r in leaky)
+failed += not ok
+print(f"{'PASS' if ok else 'FAIL'}  error messages hide file paths")
+if not ok:
+    print(f"      got: {leaky}")
+
+total = len(CASES) + 3
 print(f"\n{total - failed}/{total} passed")

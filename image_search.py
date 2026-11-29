@@ -87,8 +87,9 @@ def _missing_index_message():
     )
 
 
-def search_images(query: str, n: int = 5, species: str | None = None) -> str:
-    """Find sample photos that best match a text description."""
+def search_images_data(query: str, n: int = 5, species: str | None = None):
+    """Best-matching sample photos as a list of dicts (for the app), or an
+    error message string."""
     index = load_index()
     if index is None:
         return _missing_index_message()
@@ -103,16 +104,34 @@ def search_images(query: str, n: int = 5, species: str | None = None) -> str:
                 + ", ".join(COMMON_NAMES)
             )
         order = [i for i in order if index["species"][i] == species]
-    lines = [
-        f"{index['image_ids'][i]} | labelled {index['species'][i]} | site {index['sites'][i]} | "
-        f"{'night (infrared)' if index['night'][i] else 'day'} | score {scores[i]:.3f} | "
-        f"{'' if 'has_box' not in index else ('animal crop | ' if index['has_box'][i] else 'whole photo | ')}"
-        f"{index['urls'][i]}"
+    return [
+        {
+            "image_id": str(index["image_ids"][i]),
+            "species": str(index["species"][i]),
+            "site": str(index["sites"][i]),
+            "night": bool(index["night"][i]),
+            "score": float(scores[i]),
+            "url": str(index["urls"][i]),
+        }
         for i in order[:n]
+    ]
+
+
+def search_images(query: str, n: int = 5, species: str | None = None) -> str:
+    """Find sample photos that best match a text description (text for the model)."""
+    found = search_images_data(query, n, species)
+    if isinstance(found, str):
+        return found
+    index = load_index()
+    lines = [
+        f"{p['image_id']} | labelled {p['species']} | site {p['site']} | "
+        f"{'night (infrared)' if p['night'] else 'day'} | score {p['score']:.3f} | {p['url']}"
+        for p in found
     ]
     total = len(index["image_ids"])
     return (
-        f"Top {len(lines)} of {total} sample photos for '{query}' "
+        f"Top {len(lines)} best matches out of {total} sample photos for '{query}'. "
+        f"These are only the closest matches, NOT all matching photos "
         f"(photo index covers only: {', '.join(COMMON_NAMES)}):\n" + "\n".join(lines)
     )
 
