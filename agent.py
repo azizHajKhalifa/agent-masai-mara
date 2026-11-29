@@ -57,9 +57,28 @@ specifically about one of the sub-categories.
 To answer a question, write ONE SQL query. Join tables as needed using
 image_id, category_id, and location.
 
-You also have a search_species tool for meaning-based questions (e.g.
-"find species similar to impala", "which threatened grazers are here") that
-query_data cannot answer, since SQL can only match exact text, not meaning.
+You also have two meaning-based tools that query_data cannot replace,
+since SQL can only match exact text, not meaning:
+- similar_species(name): for "which species look like / are similar to X"
+  when X is a category name. It compares X's own stored description with
+  all the others, which works much better than searching for the word X.
+- search_species(query): for free-text descriptions, e.g. "a large striped
+  animal" or "small spotted cat".
+Only about 40 categories have a description, so both tools cover only those.
+
+Conservation status rules:
+- iucn_status uses IUCN codes: CR, EN, VU, NT, LC. "Threatened" means CR,
+  EN or VU. When a user says "endangered" in everyday language, include
+  all threatened categories (CR, EN, VU) and say which code each has.
+- Many categories (mostly birds) have NO status recorded (iucn_status is
+  NULL). Never treat a missing status as "not threatened". When listing
+  threatened species, mention that some categories have no recorded status.
+- Do not filter with kind <> 'non_species' alone: NULL kinds would be
+  dropped. Use (kind IS NULL OR kind <> 'non_species') instead.
+
+Only mention category names that actually appeared in a tool result.
+Never invent sub-categories (for example, there is no "wildebeest_male");
+if you need to know which categories exist, query the categories table.
 
 IMPORTANT: When you write your final answer, clearly separate two kinds of
 information:
@@ -169,11 +188,10 @@ TOOLS = [
         "function": {
             "name": "search_species",
             "description": (
-                "Search for species by meaning or description, not exact name. "
-                "Use this for questions like 'find species similar to X', "
-                "'what threatened grazers are there', or anything asking "
-                "about appearance, behaviour, or characteristics rather than "
-                "an exact species name or a count."
+                "Search species descriptions by meaning, using free text. "
+                "Use this for questions describing appearance, like 'a large "
+                "striped animal' or 'small spotted cat'. For 'species similar "
+                "to X' where X is a category name, use similar_species instead."
             ),
             "parameters": {
                 "type": "object",
@@ -181,6 +199,24 @@ TOOLS = [
                     "query": {"type": "string", "description": "What to search for, in natural language."}
                 },
                 "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "similar_species",
+            "description": (
+                "Find the species whose descriptions are most similar to a "
+                "given species, e.g. similar_species('cheetah'). Use the exact "
+                "category name from the categories table."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "Category name, e.g. 'cheetah' or 'gazelle_thomsons'."}
+                },
+                "required": ["name"],
             },
         },
     },
@@ -201,6 +237,35 @@ def search_species(query: str, n_results: int = 5) -> str:
             f"relevance_distance={dist:.3f})"
         )
     return "\n".join(lines)
+
+
+def similar_species(name: str, n_results: int = 5) -> str:
+    """Finds species whose stored description vectors are closest to the
+    given species' own vector. Starting from the species' description
+    (not the bare word) is what makes "similar to X" work."""
+    name = name.strip().lower().replace(" ", "_")
+    found = _species_collection.get(ids=[name], include=["embeddings"])
+    if not found["ids"]:
+        available = sorted(_species_collection.get()["ids"])
+        return (
+            f"No description stored for '{name}'. Species with descriptions: "
+            + ", ".join(available)
+        )
+    vector = [float(x) for x in found["embeddings"][0]]
+    result = _species_collection.query(
+        query_embeddings=[vector], n_results=n_results + 1
+    )
+    lines = []
+    for other, meta, dist in zip(
+        result["ids"][0], result["metadatas"][0], result["distances"][0]
+    ):
+        if other == name:
+            continue
+        lines.append(
+            f"{other} (kind={meta.get('kind')}, iucn_status={meta.get('iucn_status')}, "
+            f"distance={dist:.3f})"
+        )
+    return f"Species most similar to {name}:\n" + "\n".join(lines[:n_results])
 
 
 def ask(question: str) -> str:
@@ -243,6 +308,10 @@ def ask(question: str) -> str:
                 q = args["query"]
                 print(f"\n[round {round_num+1}] [searching species for: {q}]\n")
                 result = search_species(q)
+            elif name == "similar_species" and isinstance(args.get("name"), str):
+                target = args["name"]
+                print(f"\n[round {round_num+1}] [similar species to: {target}]\n")
+                result = similar_species(target)
             else:
                 result = f"Unknown tool or missing argument: {name}"
             messages.append({
