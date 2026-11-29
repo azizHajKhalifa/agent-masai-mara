@@ -11,6 +11,8 @@ import csv
 import json
 import threading
 import duckdb
+
+import image_search
 import chromadb
 from chromadb.utils import embedding_functions
 from dotenv import load_dotenv
@@ -65,6 +67,20 @@ since SQL can only match exact text, not meaning:
 - search_species(query): for free-text descriptions, e.g. "a large striped
   animal" or "small spotted cat".
 Only about 40 categories have a description, so both tools cover only those.
+
+You also have two PHOTO tools, which look at the camera trap images
+themselves using CLIP. They cover only a small sample: about 30 photos
+each of cheetah, leopard (20), lion, zebra, wildebeest, gazelle_thomsons,
+gazelle_grants and giraffe. Always say this limit when you use them.
+- search_images(query, species?): find sample photos matching a visual
+  description, e.g. "zebra at night", "a herd near water", "animal close
+  to the camera". Optionally restrict to one species. Show the image ids
+  and links you get back.
+- similar_species_by_photos(name): which of those 8 species LOOK most
+  alike in the photos. Use it alongside similar_species when someone asks
+  what looks like one of those 8 species.
+For counts, sites or statuses, use query_data, not the photo tools: the
+photo sample is not the whole dataset.
 
 Conservation status rules:
 - iucn_status uses IUCN codes: CR, EN, VU, NT, LC. "Threatened" means CR,
@@ -220,6 +236,45 @@ TOOLS = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "search_images",
+            "description": (
+                "Search the sample camera trap PHOTOS by what is visible in "
+                "them, e.g. 'zebra at night' or 'a herd near water'. Covers "
+                "only ~230 photos of 8 species."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "What should be visible in the photo."},
+                    "species": {
+                        "type": "string",
+                        "description": "Optional: only photos labelled with this species, e.g. 'lion'.",
+                    },
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "similar_species_by_photos",
+            "description": (
+                "Which of the 8 photo-indexed species look most alike, judged "
+                "from their photos rather than text descriptions."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "One of the 8 species, e.g. 'cheetah'."}
+                },
+                "required": ["name"],
+            },
+        },
+    },
 ]
 
 
@@ -312,6 +367,16 @@ def ask(question: str) -> str:
                 target = args["name"]
                 print(f"\n[round {round_num+1}] [similar species to: {target}]\n")
                 result = similar_species(target)
+            elif name == "search_images" and isinstance(args.get("query"), str):
+                q = args["query"]
+                sp = args.get("species") if isinstance(args.get("species"), str) else None
+                print(f"\n[round {round_num+1}] [searching photos: {q}"
+                      f"{' (' + sp + ')' if sp else ''}]\n")
+                result = image_search.search_images(q, species=sp)
+            elif name == "similar_species_by_photos" and isinstance(args.get("name"), str):
+                target = args["name"]
+                print(f"\n[round {round_num+1}] [comparing photos to: {target}]\n")
+                result = image_search.similar_species_by_photos(target)
             else:
                 result = f"Unknown tool or missing argument: {name}"
             messages.append({
